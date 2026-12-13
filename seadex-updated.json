@@ -3,7 +3,7 @@
     "name": "SeaDex (Updated)",
     "description": "SeaDex best releases, with best/alternative marking, dual-audio tags and filter words. Type filter words in the search box: bd, remux, web, dvd, dub (English audio), german, hevc, av1, 1080, 720... Put - in front to exclude (-web).",
     "manifestURI": "https://raw.githubusercontent.com/meowmingo/seadex_updated/main/seadex-updated.json",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "author": "Island, Meo",
     "type": "anime-torrent-provider",
     "icon": "https://island.clap.ing/api/extensions/icons/seadex.png",
