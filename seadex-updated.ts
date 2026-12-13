@@ -8,7 +8,9 @@
 //   dub / dual    English audio (dubbed or dual audio)    german / ger / deutsch   German audio
 //   hevc / x265 / av1
 //   2160 / 4k / 1080 / 720 / 480
-// Put "-" in front of a word to exclude it instead ("-web", "-dub").
+//   cached        only releases TorBox already has (instant)
+//   dead          also show torrents without seeders      all     ignore the default words from the settings
+// Put "-" in front of a word to exclude it instead ("-web", "-dub", "-cached").
 // Other words still refine the title as before.
 // ---------------------------------------------------------------------------------------------
 
@@ -43,6 +45,7 @@ const RF_WORDS: { [word: string]: string } = {
     "german": "ger", "ger": "ger", "deutsch": "ger", "gerdub": "ger",
     "hevc": "hevc", "x265": "hevc", "h265": "hevc", "h.265": "hevc",
     "av1": "av1",
+    "cached": "cached", "dead": "dead", "all": "all",
     "2160": "2160", "2160p": "2160", "4k": "2160",
     "1080": "1080", "1080p": "1080",
     "720": "720", "720p": "720",
@@ -128,10 +131,14 @@ function rfActive(want: RFWant): boolean {
     return want.include.length > 0 || want.exclude.length > 0
 }
 
+// Words that aren't about the release name; handled by rfFinish
+const RF_SPECIAL = ["cached", "dead", "all"]
+
 function rfMatches(info: RFInfo, want: RFWant): boolean {
     // Words of the same kind are alternatives ("bd web" = either), different kinds must all match.
     const groups: { [g: string]: string[] } = {}
     for (const k of want.include) {
+        if (RF_SPECIAL.includes(k)) continue
         const g = /^\d+$/.test(k) ? "res" : (k === "bd" || k === "remux" || k === "web" || k === "dvd") ? "src" : k
         ;(groups[g] = groups[g] || []).push(k)
     }
@@ -139,6 +146,7 @@ function rfMatches(info: RFInfo, want: RFWant): boolean {
         if (!groups[g].some(k => rfHas(info, k))) return false
     }
     for (const k of want.exclude) {
+        if (RF_SPECIAL.includes(k)) continue
         if (rfHas(info, k)) return false
     }
     return true
@@ -255,6 +263,100 @@ function sdMagnet(infoHash: string, name: string): string {
 }
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// Settings-based extras: default filter words, hiding dead torrents, TorBox cached marks.
+//
+// TorBox: the API key is NOT stored in this extension. It is read at search time from Seanime's
+// own Debrid settings (the local Seanime server), kept in memory only, and sent only to TorBox.
+// ---------------------------------------------------------------------------------------------
+
+const QOL_TB_API = "https://api.torbox.app/v1/api"
+const QOL_CACHE: { key?: { at: number, value: string }, hashes: { [h: string]: { at: number, cached: boolean } } } = { hashes: {} }
+
+function qolPref(name: string, fallback: string): string {
+    try {
+        const v = $getUserPreference(name)
+        if (v !== undefined && v !== null && String(v).trim() !== "") return String(v).trim()
+    } catch (e) { }
+    return fallback
+}
+
+// Typed filter words replace the default words from the settings; "all" turns the defaults off.
+function qolParseQuery(query: string): RFQuery {
+    const typed = rfParseQuery(query)
+    if (typed.want.include.includes("all")) return typed
+    if (typed.want.include.length || typed.want.exclude.length) return typed
+    const defaults = rfParseQuery(qolPref("defaultWords", ""))
+    return { text: typed.text, want: defaults.want }
+}
+
+async function qolTorBoxKey(): Promise<string> {
+    const k = QOL_CACHE.key
+    if (k && Date.now() - k.at < 5 * 60 * 1000) return k.value
+    let value = ""
+    try {
+        const base = qolPref("seanimeUrl", "http://127.0.0.1:43211").replace(/\/+$/, "")
+        const res = await fetch(base + "/api/v1/debrid/settings", { timeout: 5 })
+        if (res.ok) {
+            const body = res.json() as any
+            const d = body && body.data
+            if (d && d.enabled && String(d.provider).toLowerCase() === "torbox" && d.apiKey) value = String(d.apiKey)
+        }
+    } catch (e) { }
+    QOL_CACHE.key = { at: Date.now(), value }
+    return value
+}
+
+// Returns the set of info hashes TorBox has cached (empty if TorBox isn't set up in Seanime).
+async function qolTorBoxCached(hashes: string[]): Promise<Set<string> | null> {
+    const wanted = [...new Set(hashes.map(h => (h || "").toLowerCase()).filter(h => /^[a-f0-9]{40}$/.test(h)))]
+    if (!wanted.length) return new Set()
+    const key = await qolTorBoxKey()
+    if (!key) return null
+    const now = Date.now()
+    const todo = wanted.filter(h => !(QOL_CACHE.hashes[h] && now - QOL_CACHE.hashes[h].at < 10 * 60 * 1000))
+    for (let i = 0; i < todo.length; i += 100) {
+        const batch = todo.slice(i, i + 100)
+        try {
+            const res = await fetch(`${QOL_TB_API}/torrents/checkcached?hash=${batch.join(",")}&format=list`, {
+                headers: { "Authorization": "Bearer " + key },
+                timeout: 10,
+            })
+            if (!res.ok) continue
+            const body = res.json() as any
+            const found = new Set<string>(((body && body.data) || []).map((it: any) => String(it.hash || "").toLowerCase()))
+            for (const h of batch) QOL_CACHE.hashes[h] = { at: now, cached: found.has(h) }
+        } catch (e) {
+            console.warn("TorBox cache check failed: " + (e as Error).message)
+        }
+    }
+    return new Set(wanted.filter(h => QOL_CACHE.hashes[h] && QOL_CACHE.hashes[h].cached))
+}
+
+// Marks TorBox-cached results, applies "cached"/"-cached", and hides dead torrents
+// (fewer seeders than the setting), unless TorBox has them cached or "dead" was typed.
+async function qolFinish(torrents: AnimeTorrent[], want: RFWant): Promise<AnimeTorrent[]> {
+    const cached = await qolTorBoxCached(torrents.map(t => t.infoHash || ""))
+    const onlyCached = want.include.includes("cached") || qolPref("onlyCached", "false") === "true"
+    const noCached = want.exclude.includes("cached")
+    const showDead = want.include.includes("dead")
+    const minSeeders = parseInt(qolPref("minSeeders", "1")) || 0
+
+    const out: AnimeTorrent[] = []
+    for (const t of torrents) {
+        const isCached = !!cached && !!t.infoHash && cached.has(t.infoHash.toLowerCase())
+        if (cached && onlyCached && !isCached) continue
+        if (noCached && isCached) continue
+        // seeders -1 means unknown (not scraped), keep those
+        if (!showDead && !isCached && t.seeders >= 0 && t.seeders < minSeeders) continue
+        if (isCached && !/\[TorBox cached\]/.test(t.name)) t.name += " [TorBox cached]"
+        out.push(t)
+    }
+    // Cached first, then the rest in the site's order
+    return out.filter(t => /\[TorBox cached\]$/.test(t.name)).concat(out.filter(t => !/\[TorBox cached\]$/.test(t.name)))
+}
+// ---------------------------------------------------------------------------------------------
+
 
 class Provider {
 
@@ -324,14 +426,15 @@ class Provider {
         }
         if (entry.incomplete) console.log("SeaDex: This entry is marked incomplete")
 
-        const want = rfParseQuery(query).want
+        const want = qolParseQuery(query).want
         const title = media.romajiTitle || media.englishTitle || "Unknown Title"
         const torrents = await Promise.all(entry.releases.map(r => this.toAnimeTorrent(r, title)))
 
         // Best releases first, then alternatives
-        return torrents
+        const matching = torrents
             .filter(t => !rfActive(want) || rfMatches(rfInfo(t.name), want))
             .sort((a, b) => Number(b.isBestRelease) - Number(a.isBestRelease))
+        return qolFinish(matching, want)
     }
 
     private async toAnimeTorrent(r: SDRelease, title: string): Promise<AnimeTorrent> {
