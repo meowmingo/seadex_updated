@@ -1,0 +1,399 @@
+/// <reference path="../anime-torrent-provider.d.ts" />
+/// <reference path="../../core.d.ts" />
+
+// ---------------------------------------------------------------------------------------------
+// Release filters: words typed in the search box that narrow the results.
+//   bd / bluray   Blu-ray releases (remuxes included)    remux   remuxes only
+//   web           web releases                            dvd     DVD releases
+//   dub / dual    English audio (dubbed or dual audio)    german / ger / deutsch   German audio
+//   hevc / x265 / av1
+//   2160 / 4k / 1080 / 720 / 480
+// Put "-" in front of a word to exclude it instead ("-web", "-dub").
+// Other words still refine the title as before.
+// ---------------------------------------------------------------------------------------------
+
+type RFSource = "remux" | "bd" | "dvd" | "web" | ""
+
+interface RFInfo {
+    source: RFSource
+    dual: boolean
+    dub: boolean
+    ger: boolean
+    hevc: boolean
+    av1: boolean
+    res: number
+}
+
+interface RFWant {
+    include: string[]
+    exclude: string[]
+}
+
+interface RFQuery {
+    text: string
+    want: RFWant
+}
+
+const RF_WORDS: { [word: string]: string } = {
+    "bd": "bd", "bluray": "bd", "blu-ray": "bd", "bdrip": "bd",
+    "remux": "remux",
+    "web": "web", "webdl": "web", "web-dl": "web", "webrip": "web",
+    "dvd": "dvd",
+    "dub": "dub", "dubbed": "dub", "dual": "dub", "dualaudio": "dub", "dual-audio": "dub",
+    "german": "ger", "ger": "ger", "deutsch": "ger", "gerdub": "ger",
+    "hevc": "hevc", "x265": "hevc", "h265": "hevc", "h.265": "hevc",
+    "av1": "av1",
+    "2160": "2160", "2160p": "2160", "4k": "2160",
+    "1080": "1080", "1080p": "1080",
+    "720": "720", "720p": "720",
+    "480": "480", "480p": "480",
+}
+
+const RF_WEB_GROUPS = /^\[(?:SubsPlease|Erai-raws|HorribleSubs|ToonsHub|Tsundere-Raws|SubsPlus\+|Yameii|VARYG|ASW|DKB)\]/i
+
+// Splits the search box text into filter words and the rest.
+function rfParseQuery(query: string): RFQuery {
+    const include: string[] = []
+    const exclude: string[] = []
+    const rest: string[] = []
+    for (const raw of (query || "").trim().split(/\s+/)) {
+        if (!raw) continue
+        const neg = raw.startsWith("-") && raw.length > 1
+        const word = (neg ? raw.slice(1) : raw).toLowerCase()
+        const key = RF_WORDS[word]
+        if (key) {
+            (neg ? exclude : include).push(key)
+        } else {
+            rest.push(raw)
+        }
+    }
+    return { text: rest.join(" "), want: { include: [...new Set(include)], exclude: [...new Set(exclude)] } }
+}
+
+function rfInfo(name: string, extra?: { dualAudio?: boolean }): RFInfo {
+    const n = name || ""
+    let source: RFSource = ""
+    if (/\bremux\b|\bBDMV\b/i.test(n)) source = "remux"
+    else if (/\b(?:BD(?:Rip)?|BRRip|Blu[\s._-]?Ray|BD\d{3,4}p?|UHD[\s._-]?BD)\b/i.test(n)) source = "bd"
+    else if (/\bDVD(?:Rip|5|9)?\b|\bR2J\b/i.test(n)) source = "dvd"
+    else if (/\bWEB(?:[\s._-]?(?:DL|Rip))?\b|\bWEB\d{3,4}p?\b/i.test(n) ||
+        /\b(?:CR|AMZN|NF|DSNP|HIDIVE|HIDI|ADN|ABEMA|Baha|B-Global|Crunchyroll|Funimation|Netflix)\b/.test(n) ||
+        RF_WEB_GROUPS.test(n) || /\(Weekly\)|\[Weekly\]/i.test(n)) source = "web"
+
+    const dualMark = !!extra?.dualAudio ||
+        /\bdual[\s._-]?audio\b|\bmulti[\s._-]?audios?\b/i.test(n) ||
+        /\bDUAL\b/.test(n) ||
+        /\b(?:JA|JP|JPN|JAP|Japanese)\s*[+&\/]\s*(?:EN|ENG|English)\b/i.test(n) ||
+        /\b(?:EN|ENG|English)\s*[+&\/]\s*(?:JA|JP|JPN|JAP|Japanese)\b/i.test(n)
+    // A dub in another language (Mandarin, Spanish, French...) is not an English dub
+    const otherDub = /\b(?:Mandarin|Chinese|Cantonese|Spanish|Latino|Castilian|Portuguese|Brazilian|French|German|Deutsch|Italian|Hindi|Tamil|Telugu|Russian|Arabic|Korean|Thai|Indonesian|Vietnamese|Polish|Turkish)[\s._-]*Dub/i.test(n)
+    const french = /\b(?:VF|VFF|VFQ|VOSTFR|TRUEFRENCH)\b/.test(n) && !/\b(?:EN|ENG|English)\b/i.test(n)
+    // German audio: "German Dub DL", "GerDub", "(German/Deutsch, Japanese Dubs)", "[DF]", "GER BD Remux", "German ver"
+    const ger = /\bGer(?:man)?[\s._-]*(?:Dub(?:bed)?|DL)\b|\bGerDub\b|\bDeutsch\b|\[DF\]|\bGER[\s._-]*(?:BD|DL|Dub|Remux|[+&\/])|\b(?:JAP|JPN|JA)[\s._-]*[+&\/][\s._-]*GER\b|\bGerman[\s._-]*(?:Jap(?:anese)?|ver)\b/.test(n) ||
+        /\bgerman[\s._-]*dub|\bdeutsch\b|\bgerdub\b/i.test(n) ||
+        /\bAudio\b[^\]\)]*\bGER\b/i.test(n) ||
+        (/\bGerman\b/i.test(n) && !/\bGerman[\s._-]*Sub/i.test(n))
+    // Multi-audio releases that list other languages but not English don't have English audio
+    const english = /\b(?:English|ENG|EN)\b/i.test(n)
+    const dual = dualMark && !french && !(ger && !english)
+    const dub = !otherDub && /\b(?:english[\s._-]*|en[\s._-]*)?dub(?:bed)?\b/i.test(n) && !(ger && !english)
+
+    const hevc = /\b(?:HEVC|[xh][\s.]?265)\b/i.test(n)
+    const av1 = /\bAV1\b/i.test(n)
+
+    let res = 0
+    const m = n.match(/\b(2160|1440|1080|720|576|540|480|360)[pi]\b/i) || n.match(/\b\d{3,4}x(2160|1440|1080|720|576|540|480|360)p?\b/i)
+    if (m) res = parseInt(m[1])
+    else if (/\b4K\b|\bUHD\b/i.test(n)) res = 2160
+
+    return { source, dual, dub, ger, hevc, av1, res }
+}
+
+function rfHas(info: RFInfo, key: string): boolean {
+    switch (key) {
+        case "bd": return info.source === "bd" || info.source === "remux"
+        case "remux": return info.source === "remux"
+        case "web": return info.source === "web"
+        case "dvd": return info.source === "dvd"
+        case "dub": return info.dual || info.dub
+        case "ger": return info.ger
+        case "hevc": return info.hevc
+        case "av1": return info.av1
+        case "2160": case "1080": case "720": case "480": return info.res === parseInt(key)
+    }
+    return true
+}
+
+function rfActive(want: RFWant): boolean {
+    return want.include.length > 0 || want.exclude.length > 0
+}
+
+function rfMatches(info: RFInfo, want: RFWant): boolean {
+    // Words of the same kind are alternatives ("bd web" = either), different kinds must all match.
+    const groups: { [g: string]: string[] } = {}
+    for (const k of want.include) {
+        const g = /^\d+$/.test(k) ? "res" : (k === "bd" || k === "remux" || k === "web" || k === "dvd") ? "src" : k
+        ;(groups[g] = groups[g] || []).push(k)
+    }
+    for (const g in groups) {
+        if (!groups[g].some(k => rfHas(info, k))) return false
+    }
+    for (const k of want.exclude) {
+        if (rfHas(info, k)) return false
+    }
+    return true
+}
+
+// Adds standard tags Seanime's own filters can read ("Dubbed" filter, "Original + Dub" badge).
+function rfTagName(name: string, info: RFInfo): string {
+    let out = name
+    if (info.dual && !/\bdual[\s._-]?audio\b|\bmulti[\s._-]?audios?\b/i.test(out)) out += " [Dual Audio]"
+    else if (!info.dual && info.dub && !/\bdub(?:bed)?\b/i.test(out)) out += " [Dub]"
+    return out
+}
+
+// Search terms that make the site return more of the wanted releases (OR-group syntax).
+function rfSearchTerms(want: RFWant): string {
+    const terms: string[] = []
+    const src = want.include.filter(k => k === "bd" || k === "remux" || k === "web" || k === "dvd")
+    if (src.length === 1) {
+        if (src[0] === "bd") terms.push("(BD|Blu-ray|BluRay|BDRip|Remux)")
+        if (src[0] === "remux") terms.push("Remux")
+        if (src[0] === "web") terms.push("(WEB|WEB-DL|WEBRip|CR|AMZN|NF|SubsPlease|Erai-raws)")
+        if (src[0] === "dvd") terms.push("(DVD|DVDRip)")
+    }
+    if (want.include.includes("dub")) terms.push("(Dual|Dub|Dubbed|Multi-Audio)")
+    if (want.include.includes("ger")) terms.push("(German|Deutsch|GerDub|GER)")
+    return terms.join(" ")
+}
+// ---------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------
+// SeaDex lookup: which Nyaa releases SeaDex lists for an AniList entry (best and alternatives).
+// ---------------------------------------------------------------------------------------------
+
+interface SDRelease {
+    infoHash: string
+    isBest: boolean
+    dualAudio: boolean
+    url: string
+    releaseGroup: string
+    created: string
+    size: number
+    fileNames: string[]
+    tags: string[]
+}
+
+interface SDEntry {
+    incomplete: boolean
+    notes: string
+    releases: SDRelease[]
+}
+
+const SD_DEFAULT_URL = "https://seadex.moe/api/collections/entries/records"
+const SD_CACHE: { [id: number]: { at: number, entry: SDEntry | null } } = {}
+
+async function sdFetchEntry(mediaId: number, baseUrl: string = SD_DEFAULT_URL): Promise<SDEntry | null> {
+    if (!mediaId) return null
+    const cached = SD_CACHE[mediaId]
+    if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.entry
+
+    const filter = encodeURIComponent(`alID="${mediaId}"`)
+    const res = await fetch(`${baseUrl}?page=1&perPage=1&filter=${filter}&skipTotal=1&expand=trs`, { timeout: 10 })
+    if (!res.ok) throw new Error(`SeaDex request failed with status ${res.status}`)
+    const data = res.json() as any
+    const item = data && data.items && data.items[0]
+    let entry: SDEntry | null = null
+    if (item) {
+        const trs: any[] = (item.expand && item.expand.trs) || []
+        entry = {
+            incomplete: !!item.incomplete,
+            notes: item.notes || "",
+            releases: trs
+                .filter(tr => tr.tracker === "Nyaa" && tr.url && tr.url.includes("nyaa.si") && tr.infoHash && tr.infoHash !== "<redacted>")
+                .map(tr => ({
+                    infoHash: String(tr.infoHash).toLowerCase(),
+                    isBest: !!tr.isBest,
+                    dualAudio: !!tr.dualAudio,
+                    url: tr.url,
+                    releaseGroup: tr.releaseGroup || "",
+                    created: tr.created || "",
+                    size: (tr.files || []).reduce((sum: number, f: any) => sum + (f.length || 0), 0),
+                    fileNames: (tr.files || []).map((f: any) => f.name || f.path || ""),
+                    tags: tr.tags || [],
+                })),
+        }
+    }
+    SD_CACHE[mediaId] = { at: Date.now(), entry }
+    return entry
+}
+
+// Marks results that SeaDex lists as the best release (shows Seanime's "Highest quality" badge).
+async function sdMarkBest(torrents: AnimeTorrent[], mediaId: number): Promise<void> {
+    if (!torrents.length || !mediaId) return
+    try {
+        const entry = await sdFetchEntry(mediaId)
+        if (!entry) return
+        const best = new Set(entry.releases.filter(r => r.isBest).map(r => r.infoHash))
+        for (const t of torrents) {
+            if (t.infoHash && best.has(t.infoHash.toLowerCase())) t.isBestRelease = true
+        }
+    } catch (e) {
+        console.warn("SeaDex lookup failed: " + (e as Error).message)
+    }
+}
+
+function sdMagnet(infoHash: string, name: string): string {
+    const trackers = [
+        "http://nyaa.tracker.wf:7777/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+    ]
+    return `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(name)}` + trackers.map(t => "&tr=" + encodeURIComponent(t)).join("")
+}
+// ---------------------------------------------------------------------------------------------
+
+
+class Provider {
+
+    public getSettings(): AnimeProviderSettings {
+        return {
+            type: "special",
+            canSmartSearch: true, // Allowed for previews
+            supportsAdult: false,
+            // "query" shows the search box, used for the filter words ("bd", "dub", "-web"...)
+            smartSearchFilters: ["query"],
+        }
+    }
+
+    public async getLatest(): Promise<AnimeTorrent[]> {
+        return []
+    }
+
+    public async search(options: AnimeSearchOptions): Promise<AnimeTorrent[]> {
+        return this.findTorrents(options.media, options.query)
+    }
+
+    public async smartSearch(options: AnimeSmartSearchOptions): Promise<AnimeTorrent[]> {
+        return this.findTorrents(options.media, options.query)
+    }
+
+    public async getTorrentInfoHash(torrent: AnimeTorrent): Promise<string> {
+        return torrent.infoHash || ""
+    }
+
+    public async getTorrentMagnetLink(torrent: AnimeTorrent): Promise<string> {
+        // The info hash is known, so the magnet link can be built without loading the Nyaa page
+        if (torrent.magnetLink) return torrent.magnetLink
+        if (torrent.infoHash) return sdMagnet(torrent.infoHash, torrent.name)
+        throw new Error("Could not build magnet link for: " + torrent.name)
+    }
+
+    private getUri(): string {
+        try {
+            const customUrl = ($getUserPreference("apiUrl") || "").trim()
+            if (customUrl) {
+                // The old address now redirects here
+                return customUrl.replace("://releases.moe/", "://seadex.moe/")
+            }
+        }
+        catch (e) {
+        }
+        return SD_DEFAULT_URL
+    }
+
+    private async findTorrents(media: AnimeSearchOptions["media"], query: string): Promise<AnimeTorrent[]> {
+        if (!media || !media.id) {
+            console.log("SeaDex: Media ID is missing, cannot search.")
+            return []
+        }
+
+        let entry: SDEntry | null
+        try {
+            entry = await sdFetchEntry(media.id, this.getUri())
+        }
+        catch (error) {
+            console.error("SeaDex: Error fetching records: " + (error as Error).message)
+            return []
+        }
+        if (!entry || entry.releases.length === 0) {
+            console.log("SeaDex: No Nyaa releases listed for media ID " + media.id)
+            return []
+        }
+        if (entry.incomplete) console.log("SeaDex: This entry is marked incomplete")
+
+        const want = rfParseQuery(query).want
+        const title = media.romajiTitle || media.englishTitle || "Unknown Title"
+        const torrents = await Promise.all(entry.releases.map(r => this.toAnimeTorrent(r, title)))
+
+        // Best releases first, then alternatives
+        return torrents
+            .filter(t => !rfActive(want) || rfMatches(rfInfo(t.name), want))
+            .sort((a, b) => Number(b.isBestRelease) - Number(a.isBestRelease))
+    }
+
+    private async toAnimeTorrent(r: SDRelease, title: string): Promise<AnimeTorrent> {
+        let date = ""
+        try {
+            const d = new Date(r.created.replace(" ", "T"))
+            if (!isNaN(d.getTime())) date = d.toISOString()
+        } catch (e) { }
+
+        const ret: AnimeTorrent = {
+            name: `[${r.releaseGroup}] ${title}`,
+            date: date,
+            size: r.size,
+            formattedSize: "",
+            seeders: -1,
+            leechers: 0,
+            downloadCount: 0,
+            link: r.url,
+            downloadUrl: r.url.replace("/view/", "/download/") + ".torrent",
+            infoHash: r.infoHash,
+            magnetLink: "",
+            resolution: "",
+            isBatch: true,
+            episodeNumber: -1,
+            releaseGroup: r.releaseGroup,
+            isBestRelease: r.isBest,
+            confirmed: true,
+        }
+
+        try {
+            const res = await fetch(r.url, { timeout: 10 })
+            if (res.ok) {
+                const $ = LoadDoc(res.text())
+                const pageTitle = $("h3.panel-title").first().text().trim()
+                if (pageTitle) ret.name = pageTitle
+
+                $(".panel-body .row div.col-md-1").each((i, el) => {
+                    const label = el.text().trim()
+                    const value = el.next().text().trim()
+                    if (label === "Seeders:") ret.seeders = parseInt(value) || 0
+                    else if (label === "Leechers:") ret.leechers = parseInt(value) || 0
+                    else if (label === "Completed:" || label === "Downloads:") ret.downloadCount = parseInt(value) || 0
+                    else if (label === "File size:") ret.formattedSize = value
+                })
+            }
+        }
+        catch (e) {
+            console.warn("SeaDex: Failed to load Nyaa page: " + (e as Error).message)
+        }
+
+        // The page name doesn't always say what the release is; fall back on the first file name
+        let info = rfInfo(ret.name, { dualAudio: r.dualAudio })
+        if (!info.source && r.fileNames.length) {
+            const fileInfo = rfInfo(r.fileNames[0])
+            if (fileInfo.source) ret.name += fileInfo.source === "remux" ? " [BD Remux]" : fileInfo.source === "bd" ? " [BD]" : fileInfo.source === "web" ? " [WEB]" : ""
+            info = rfInfo(ret.name, { dualAudio: r.dualAudio })
+        }
+        ret.name = rfTagName(ret.name, info)
+
+        const metadata = $habari.parse(ret.name)
+        ret.resolution = metadata.video_resolution || (info.res ? info.res + "p" : "")
+        ret.releaseGroup = r.releaseGroup || metadata.release_group || ""
+        return ret
+    }
+}
